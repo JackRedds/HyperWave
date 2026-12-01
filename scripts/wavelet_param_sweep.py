@@ -13,6 +13,12 @@ The key ``snr`` is special: it sets the injected network optimal SNR
 sweep works for every waveform. ``--waveform`` takes several families (or
 ``all``) and repeats the whole grid for each of them.
 
+``--noise-seeds`` repeats every grid point over several detector-noise
+realisations (``--noise-seeds 0-9`` or ``0,3,7``); only the noise changes, the
+injected signal and the sampler seed (``--seed``) stay fixed. Those runs write
+``run_XXXX_nSSS.npz`` (``SSS`` = noise seed), and the summary gains a
+``sweep_summary_noise.csv`` aggregating each grid point over its realisations.
+
 ``--set KEY=VALUE`` holds a parameter fixed (away from the script default) for
 every run; prefix it with a family (``--set sg:quality=10``) to apply it to that
 family only. Every other option is passed straight through to
@@ -37,6 +43,9 @@ Run::
     # every waveform at the same set of network SNRs (5 families x 4 SNRs = 20 runs)
     python scripts/wavelet_param_sweep.py --waveform all --sweep snr=8,15,30,60 \\
         --outdir results/snr_sweep --device gpu --proposal flowfisher
+    # each SNR in 10 noise realisations (7 SNRs x 10 seeds = 70 runs, --array=0-69)
+    python scripts/wavelet_param_sweep.py --waveform wnb --sweep snr=10,20,30,40,60,80,100 \\
+        --noise-seeds 0-9 --outdir results/snr_noise_sweep ...
     # one run per SLURM array task (--array=0-5), then collect the summary
     python scripts/wavelet_param_sweep.py ... --indices $SLURM_ARRAY_TASK_ID
     python scripts/wavelet_param_sweep.py ... --summarize-only
@@ -121,21 +130,78 @@ def set_for(waveform, items):
     return out
 
 
-def run_paths(outdir, waveform, j):
-    base = os.path.join(outdir, waveform, f"run_{j:04d}")
+def parse_noise_seeds(spec):
+    """``"0-9"`` | ``"0,3,7"`` | ``"0-4,10"`` -> sorted unique list of ints."""
+    seeds = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo, sep, hi = part.partition("-")
+        try:
+            seeds += list(range(int(lo), int(hi) + 1)) if sep else [int(part)]
+        except ValueError:
+            raise SystemExit(f"--noise-seeds expects e.g. 0-9 or 0,3,7, got {spec!r}")
+    if not seeds:
+        raise SystemExit(f"--noise-seeds {spec!r} gives no seeds")
+    return sorted(set(seeds))
+
+
+def run_paths(outdir, waveform, j, noise_seed=None):
+    name = f"run_{j:04d}" if noise_seed is None else f"run_{j:04d}_n{noise_seed:03d}"
+    base = os.path.join(outdir, waveform, name)
     return base + ".npz", base + ".log", base
+
+
+def summarize_noise(outdir, rows, keys):
+    """Aggregate per-realisation rows over noise seeds for each (waveform, grid point)."""
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["waveform"], r["run"]), []).append(r)
+    out = []
+    for (waveform, j), rs in groups.items():
+        med = np.array([r["overlap_median"] for r in rs])
+        rec = np.array([r["rec_snr_median"] for r in rs])
+        out.append(dict(
+            waveform=waveform, run=j, **{k: rs[0][k] for k in keys},
+            n_noise=len(rs), inj_snr=rs[0]["inj_snr"],
+            overlap_median_mean=float(med.mean()),
+            overlap_median_std=float(med.std(ddof=1)) if len(rs) > 1 else 0.0,
+            overlap_median_min=float(med.min()),
+            overlap_median_max=float(med.max()),
+            rec_snr_median_mean=float(rec.mean()),
+            rec_snr_median_std=float(rec.std(ddof=1)) if len(rs) > 1 else 0.0,
+            n_converged=sum(r["converged"] for r in rs),
+        ))
+    path = os.path.join(outdir, "sweep_summary_noise.csv")
+    with open(path, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(out[0]))
+        writer.writeheader()
+        writer.writerows(out)
+    print(f"\n[summary] aggregated over noise realisations -> {path}")
+    print(f"{'waveform':>8s}  " + "  ".join(f"{k:>20s}" for k in keys)
+          + f"  {'n':>3s}  {'inj_SNR':>8s}  {'overlap mean+-std [min,max]':>32s}  "
+            f"{'rec_SNR':>14s}  conv")
+    for r in out:
+        print(f"{r['waveform']:>8s}  " + "  ".join(f"{r[k]:>20.6g}" for k in keys)
+              + f"  {r['n_noise']:3d}  {r['inj_snr']:8.1f}  "
+                f"{r['overlap_median_mean']:.3f}+-{r['overlap_median_std']:.3f} "
+                f"[{r['overlap_median_min']:.3f}, {r['overlap_median_max']:.3f}]  "
+                f"{r['rec_snr_median_mean']:6.1f}+-{r['rec_snr_median_std']:<5.1f}  "
+                f"{r['n_converged']}/{r['n_noise']}")
 
 
 def summarize(outdir, runs):
     rows = []
-    for i, (waveform, j, point) in enumerate(runs):
-        npz, _, _ = run_paths(outdir, waveform, j)
+    for i, (waveform, j, point, noise_seed) in enumerate(runs):
+        npz, _, _ = run_paths(outdir, waveform, j, noise_seed)
         if not os.path.exists(npz):
             continue
         r = np.load(npz, allow_pickle=False)
         ov, rs = r["overlap"], r["rec_snr"]
         rows.append(dict(
             index=i, waveform=waveform, run=j, **point,
+            noise_seed=-1 if noise_seed is None else noise_seed,
             inj_snr=float(r["inj_snr"]),
             overlap_median=float(np.median(ov)),
             overlap_5=float(np.percentile(ov, 5)),
@@ -157,12 +223,17 @@ def summarize(outdir, runs):
 
     keys = list(runs[0][2])
     print(f"\n[summary] {len(rows)}/{len(runs)} runs finished -> {path}")
+    noisy = runs[0][3] is not None
     print(f"{'waveform':>8s}  " + "  ".join(f"{k:>20s}" for k in keys)
+          + (f"  {'noise':>5s}" if noisy else "")
           + f"  {'inj_SNR':>8s}  {'overlap [5,50,95]':>22s}  {'rec_SNR':>8s}  conv")
     for r in rows:
         print(f"{r['waveform']:>8s}  " + "  ".join(f"{r[k]:>20.6g}" for k in keys)
+              + (f"  {r['noise_seed']:5d}" if noisy else "")
               + f"  {r['inj_snr']:8.1f}  [{r['overlap_5']:.3f}, {r['overlap_median']:.3f}, "
                 f"{r['overlap_95']:.3f}]  {r['rec_snr_median']:8.1f}  {'y' if r['converged'] else 'n'}")
+    if noisy:
+        summarize_noise(outdir, rows, keys)
 
 
 def main():
@@ -180,6 +251,9 @@ def main():
                         "runs when prefixed (repeatable)")
     p.add_argument("--zip", action="store_true",
                    help="pair the --sweep lists element-wise instead of taking the product")
+    p.add_argument("--noise-seeds", default=None, metavar="SEEDS",
+                   help="repeat every grid point over these detector-noise realisations "
+                        "(e.g. 0-9 or 0,3,7); the injection and sampler seed stay fixed")
     p.add_argument("--outdir", default="results/param_sweep")
     p.add_argument("--indices", type=int, nargs="+", default=None,
                    help="only run these grid indices (e.g. $SLURM_ARRAY_TASK_ID)")
@@ -195,15 +269,18 @@ def main():
                    help="only (re)build sweep_summary.csv from finished runs")
     args, passthrough = p.parse_known_args()
 
-    for flag in ("--waveform", "--inj-param", "--inj-snr", "--outfile", "--recon-plot"):
+    for flag in ("--waveform", "--inj-param", "--inj-snr", "--outfile", "--recon-plot",
+                 "--noise-seed"):
         if any(a == flag or a.startswith(flag + "=") for a in passthrough):
             p.error(f"{flag} is set by the sweep; don't pass it through")
 
     waveforms = parse_waveforms(args.waveform)
     sweeps = parse_sweeps(args.sweep)
     grid = build_grid(sweeps, args.zip)
-    # global run list: the whole grid for each waveform in turn
-    runs = [(w, j, point) for w in waveforms for j, point in enumerate(grid)]
+    noise_seeds = parse_noise_seeds(args.noise_seeds) if args.noise_seeds else [None]
+    # global run list: for each waveform, each grid point, each noise realisation
+    runs = [(w, j, point, n) for w in waveforms for j, point in enumerate(grid)
+            for n in noise_seeds]
     for w in waveforms:
         os.makedirs(os.path.join(args.outdir, w), exist_ok=True)
 
@@ -218,13 +295,15 @@ def main():
 
     swept = (f"{'zipped' if args.zip else 'product'} of {', '.join(sweeps)}"
              if sweeps else "default injection")
-    print(f"[sweep] {', '.join(waveforms)} x {len(grid)} grid points ({swept}) = "
+    noise_desc = (f" x {len(noise_seeds)} noise realisations" if noise_seeds != [None] else "")
+    print(f"[sweep] {', '.join(waveforms)} x {len(grid)} grid points ({swept}){noise_desc} = "
           f"{len(runs)} runs; running {len(indices)} -> {args.outdir}")
     failed = []
     for i in indices:
-        waveform, j, point = runs[i]
-        npz, log, base = run_paths(args.outdir, waveform, j)
-        label = ", ".join([waveform] + [f"{k}={v:.6g}" for k, v in point.items()])
+        waveform, j, point, noise_seed = runs[i]
+        npz, log, base = run_paths(args.outdir, waveform, j, noise_seed)
+        label = ", ".join([waveform] + [f"{k}={v:.6g}" for k, v in point.items()]
+                          + ([] if noise_seed is None else [f"noise_seed={noise_seed}"]))
         if args.resume and os.path.exists(npz):
             print(f"[{i:04d}] {label}: done already, skipping")
             continue
@@ -237,6 +316,8 @@ def main():
                 cmd += ["--inj-snr", repr(v)]
             else:
                 cmd += ["--inj-param", f"{k}={v!r}"]
+        if noise_seed is not None:
+            cmd += ["--noise-seed", str(noise_seed)]
         cmd += ["--outfile", npz]
         if args.recon_plots:
             cmd += ["--recon-plot", base + ".png"]

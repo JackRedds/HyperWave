@@ -217,7 +217,8 @@ def build_problem(args):
 
     noise = DetectorNoise(args.duration, args.fs, trigger_time, detectors,
                           minimum_frequency=fmin, maximum_frequency=fmax)
-    noise.generate_noise(real_noise=False, seed=args.seed)
+    noise_seed = args.seed if args.noise_seed is None else args.noise_seed
+    noise.generate_noise(real_noise=False, seed=noise_seed)
 
     fam = WAVEFORMS[args.waveform]
     params, ellipticity = injection_parameters(args.waveform, args.inj_overrides)
@@ -424,6 +425,10 @@ def main():
                    help="std [rad] of the sky-only Gaussian move on ra/dec/psi "
                         "(half that on ellipticity); was 0.1 inside a joint move")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--noise-seed", type=int, default=None,
+                   help="seed for the Gaussian detector-noise realisation only (default: "
+                        "--seed); the injected waveform (incl. the wnb burst) and the sampler "
+                        "keep using --seed, so varying this changes just the noise")
     p.add_argument("--inj-ra", type=float, default=None, help="override injected RA [rad]")
     p.add_argument("--inj-dec", type=float, default=None, help="override injected Dec [rad]")
     p.add_argument("--inj-psi", type=float, default=None, help="override injected psi [rad]")
@@ -511,6 +516,10 @@ def main():
     args = p.parse_args()
     if args.polarized and args.waveform != "wnb":
         p.error("--polarized only applies to --waveform wnb")
+    if args.fmax >= args.fs / 2:
+        # the PSD is zero at Nyquist, which turns the SNR, the --inj-snr rescaling and
+        # the likelihood into NaN
+        p.error(f"--fmax must be below Nyquist (fs/2 = {args.fs / 2:g} Hz)")
 
     # apply injection-sky overrides BEFORE any build_problem call, so the GPU
     # problem and its CPU gpu-check twin are built from the SAME injection
@@ -616,7 +625,12 @@ def main():
     if template.backend_name != "numpy":
         cpu_args = copy.copy(args)
         cpu_args.device = "cpu"
-        _, l_cpu, _, ell_cpu, _, _, _, _, _, _ = build_problem(cpu_args)
+        _, l_cpu, _, ell_cpu, _, _, _, _, _, data_cpu = build_problem(cpu_args)
+        # separates "the twin injected different data" from "the likelihoods differ"
+        data_diff = float(np.max(np.abs(data_noisy - data_cpu))) / float(np.max(np.abs(data_cpu)))
+        print(f"[gpu-check] max|data GPU-problem - CPU-twin| rel = {data_diff:.2e} "
+              f"(NaN in data: GPU-problem {int(np.isnan(data_noisy).sum())}, "
+              f"CPU-twin {int(np.isnan(data_cpu).sum())})")
         rng_c = np.random.default_rng(123)
         k = [3, 1, 5, 2, 4]
         M = sum(k)
@@ -635,6 +649,9 @@ def main():
             b = l_cpu.grouped_log_like(w, wg, ra, dec, psi, ell_cpu)
         rel = float(np.max(np.abs(a - b))) / max(float(np.max(np.abs(b))), 1e-300)
         print(f"[gpu-check] max|GPU-CPU| rel log-like diff = {rel:.2e}")
+        if not np.isfinite(rel):
+            print(f"[gpu-check] GPU log-likes: {np.asarray(a)}")
+            print(f"[gpu-check] CPU log-likes: {np.asarray(b)}")
         assert rel < 1e-6, "GPU and CPU likelihoods disagree!"
 
     stopper = None
@@ -954,7 +971,8 @@ def main():
     if args.outfile:
         td = {k: summ[k] for k in ("t", "median_t", "band_lo_t", "band_hi_t", "inj_t")
               if k in summ}
-        np.savez(args.outfile, waveform=args.waveform, polarized=args.polarized, nleaves=nleaves, inj_snr=inj_snr, converged=converged,
+        np.savez(args.outfile, waveform=args.waveform, polarized=args.polarized,
+                 seed=args.seed, noise_seed=(args.seed if args.noise_seed is None else args.noise_seed), nleaves=nleaves, inj_snr=inj_snr, converged=converged,
                  extrinsic=(sampler.get_chain()["extrinsic"][:, 0].reshape(-1, 4).astype(np.float32)
                             if "extrinsic" in sampler.get_chain() else np.zeros((0, 4))),
                  inj_sky=np.array([RA_INJ, DEC_INJ, PSI_INJ]),

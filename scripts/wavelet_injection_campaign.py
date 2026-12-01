@@ -834,6 +834,10 @@ def main():
     args = p.parse_args()
     if args.polarized and args.waveform != "wnb":
         p.error("--polarized only applies to --waveform wnb")
+    if args.fmax >= args.fs / 2:
+        # the PSD is zero at Nyquist, which turns the SNR, the --inj-snr rescaling and
+        # the likelihood into NaN
+        p.error(f"--fmax must be below Nyquist (fs/2 = {args.fs / 2:g} Hz)")
 
     os.makedirs(args.outdir, exist_ok=True)
     if args.summarize_only:
