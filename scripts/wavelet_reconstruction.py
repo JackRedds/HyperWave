@@ -979,6 +979,7 @@ def main():
                  inj_param_names=np.array(list(params)),
                  inj_param_values=np.array(list(params.values()), dtype=float),
                  sampled_steps=sampled_steps, sample_seconds=sample_t, per_step=per_step,
+                 acc_in_model=im_acc, acc_rj=rj_acc,
                  device=template.backend_name, overlap=ov, rec_snr=rs,
                  recon_median=summ["median"], recon_band_lo=summ["band_lo"],
                  recon_band_hi=summ["band_hi"], freqs=freqs, true_signal=true_signal,
