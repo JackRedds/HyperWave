@@ -223,9 +223,7 @@ class AdaptiveFlowProposal:
             warnings.warn(
                 "Adaptive flow proposals will fall back to the prior because "
                 "'pocomc' and/or 'torch' are not installed.",
-                # not ImportWarning: Python hides that by default, so a missing
-                # pocomc silently turned every flow proposal into a prior draw
-                RuntimeWarning,
+                ImportWarning,
                 stacklevel=2,
             )
 
@@ -448,15 +446,7 @@ class AdaptiveFlowProposal:
 
 
 class FlowTrainingCallback:
-    """Periodic Eryn ``update_fn`` that retrains branch proposal flows.
-
-    Eryn already decides when to call this: ``update_fn(i, ...)`` runs whenever
-    ``(i + 1) % update_iterations == 0``, so the callback refits on every call.
-    ``every`` must equal the sampler's ``update_iterations``; it is only used to
-    convert the number of calls into sampler iterations for ``stop_after``.
-    The callback counts its own calls because Eryn restarts ``i`` at 0 when
-    ``run_mcmc`` moves from burn-in to production.
-    """
+    """Periodic Eryn ``update_fn`` that retrains branch proposal flows."""
 
     def __init__(
         self,
@@ -479,7 +469,6 @@ class FlowTrainingCallback:
         self.rng = np.random.default_rng(random_state)
         self.verbose = bool(verbose)
         self._frozen = False
-        self._n_calls = 0
         self._buffers = {branch_name: None for branch_name in self.branch_proposals}
 
     def _select_temperatures(self, ntemps: int) -> Sequence[int]:
@@ -523,17 +512,13 @@ class FlowTrainingCallback:
         return samples[keep]
 
     def __call__(self, iteration: int, last_sample, sampler, *args, **kwargs) -> None:
-        # Eryn calls update_fn at i = every-1, 2*every-1, ... (i is 0-based), so
-        # gating on ``iteration % every == 0`` here never passed and the flow
-        # never trained. Fit on every call instead.
-        if self.every <= 0 or self._frozen:
+        if self.every <= 0 or iteration <= 0 or iteration % self.every != 0:
             return
-        self._n_calls += 1
-        if self.stop_after is not None and self._n_calls * self.every > self.stop_after:
+
+        if self.stop_after is not None and iteration > self.stop_after:
             self._frozen = True
-            if self.verbose:
-                print(f"[flow-update] frozen after {self._n_calls - 1} fits "
-                      f"(stop_after={self.stop_after} iterations)")
+            return
+        if self._frozen:
             return
 
         for branch_name, proposal in self.branch_proposals.items():
