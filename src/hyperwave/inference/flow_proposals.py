@@ -223,7 +223,9 @@ class AdaptiveFlowProposal:
             warnings.warn(
                 "Adaptive flow proposals will fall back to the prior because "
                 "'pocomc' and/or 'torch' are not installed.",
-                ImportWarning,
+                # not ImportWarning: Python hides that by default, so a missing
+                # pocomc silently turned every flow proposal into a prior draw
+                RuntimeWarning,
                 stacklevel=2,
             )
 
@@ -234,8 +236,11 @@ class AdaptiveFlowProposal:
         torch, pc = require_flow_backend()
         self._torch = torch
         self._flow = pc.Flow(self.ndim, flow=self.flow_spec)
-        if self.device is not None and hasattr(self._flow, "to"):
-            self._flow = self._flow.to(self.device)
+        if self.device is not None:
+            # pocomc.Flow is a plain class (no .to()); move the zuko module it wraps.
+            module = getattr(self._flow, "flow", self._flow)
+            if hasattr(module, "to"):
+                module.to(self.device)
         return self._flow
 
     def _sample_prior(self, size: int, random_state: Optional[int] = None) -> np.ndarray:
@@ -446,7 +451,15 @@ class AdaptiveFlowProposal:
 
 
 class FlowTrainingCallback:
-    """Periodic Eryn ``update_fn`` that retrains branch proposal flows."""
+    """Periodic Eryn ``update_fn`` that retrains branch proposal flows.
+
+    Eryn already decides when to call this: ``update_fn(i, ...)`` runs whenever
+    ``(i + 1) % update_iterations == 0``, so the callback refits on every call.
+    ``every`` must equal the sampler's ``update_iterations``; it is only used to
+    convert the number of calls into sampler iterations for ``stop_after``.
+    The callback counts its own calls because Eryn restarts ``i`` at 0 when
+    ``run_mcmc`` moves from burn-in to production.
+    """
 
     def __init__(
         self,
@@ -469,7 +482,8 @@ class FlowTrainingCallback:
         self.rng = np.random.default_rng(random_state)
         self.verbose = bool(verbose)
         self._frozen = False
-        self._buffers = {branch_name: None for branch_name in self.branch_proposals}
+        self._n_calls = 0
+        self._buffers ={branch_name: None for branch_name in self.branch_proposals}
 
     def _select_temperatures(self, ntemps: int) -> Sequence[int]:
         if self.temperature_indices is None:
@@ -512,13 +526,17 @@ class FlowTrainingCallback:
         return samples[keep]
 
     def __call__(self, iteration: int, last_sample, sampler, *args, **kwargs) -> None:
-        if self.every <= 0 or iteration <= 0 or iteration % self.every != 0:
+        # Eryn calls update_fn at i = every-1, 2*every-1, ... (i is 0-based), so
+        # gating on ``iteration % every == 0`` here never passed and the flow
+        # never trained. Fit on every call instead.
+        if self.every <= 0 or self._frozen:
             return
-
-        if self.stop_after is not None and iteration > self.stop_after:
+        self._n_calls += 1
+        if self.stop_after is not None and self._n_calls * self.every > self.stop_after:
             self._frozen = True
-            return
-        if self._frozen:
+            if self.verbose:
+                print(f"[flow-update] frozen after {self._n_calls - 1} fits "
+                      f"(stop_after={self.stop_after} iterations)")
             return
 
         for branch_name, proposal in self.branch_proposals.items():

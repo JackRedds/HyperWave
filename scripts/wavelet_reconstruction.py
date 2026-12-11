@@ -503,6 +503,16 @@ def main():
                    help="retrain the flow every N sampler iterations (proposal=flow)")
     p.add_argument("--flow-epochs", type=int, default=200,
                    help="max epochs per flow retrain (proposal=flow)")
+    p.add_argument("--flow-spec", type=str, default="nsf6",
+                   help="pocomc flow preset for the adaptive flow, e.g. nsf3 or nsf6 "
+                        "(proposal=flow/flowfisher/fisherflow)")
+    p.add_argument("--flow-device", choices=["cpu", "gpu"], default="cpu",
+                   help="device for the adaptive flow (proposal=flow/flowfisher/fisherflow), "
+                        "independent of --device (which places the likelihood). The 5-D flow "
+                        "benchmarks faster on CPU (notebooks/pocomc_flow_device_benchmark.ipynb)")
+    p.add_argument("--torch-threads", type=int, default=4,
+                   help="torch CPU threads (torch.set_num_threads); 1-4 beat the all-cores "
+                        "default for the small adaptive flow. 0 keeps torch's default")
     p.add_argument("--draws", type=int, default=800,
                    help="posterior draws used for the reconstruction-vs-injection comparison")
     p.add_argument("--recon-plot", type=str, default=None,
@@ -514,6 +524,12 @@ def main():
     p.add_argument("--init-ckpt", type=str, default="results/amortized_flow.pt",
                    help="amortized-flow checkpoint (--init amortized)")
     args = p.parse_args()
+    if args.torch_threads > 0:
+        try:
+            import torch
+            torch.set_num_threads(args.torch_threads)
+        except ImportError:
+            pass
     if args.polarized and args.waveform != "wnb":
         p.error("--polarized only applies to --waveform wnb")
     if args.fmax >= args.fs / 2:
@@ -747,10 +763,11 @@ def main():
         # ISOLATION CONFIG: data-informed (guided) births exactly as in 'fisher',
         # plus an IN-MODEL flow independence move -- so any difference vs 'fisher'
         # is attributable to the in-model flow, and vs 'flowfisher' to the births.
-        device = "cuda" if (args.device == "gpu" and torch_cuda_available()) else "cpu"
+        device = "cuda" if (args.flow_device == "gpu" and torch_cuda_available()) else "cpu"
         flow = build_flow_proposal(args.duration, minimum_frequency=args.fmin,
                                    maximum_frequency=args.fmax, device=device,
-                                   train_config={"epochs": args.flow_epochs})
+                                   train_config={"epochs": args.flow_epochs},
+                                   flow=args.flow_spec)
         flow_branch = {"signal": flow}
         guided = build_guided_birth(template, data_noisy, psd, spec)
         gen = {b: guided[b] for b in branch_names}
@@ -765,10 +782,11 @@ def main():
               f"(w=0.3), train_every={args.flow_train_every}")
     elif args.proposal == "flowfisher":
         # learned-flow births (efficient RJ) + the proven Fisher in-model cascade.
-        device = "cuda" if (args.device == "gpu" and torch_cuda_available()) else "cpu"
+        device = "cuda" if (args.flow_device == "gpu" and torch_cuda_available()) else "cpu"
         flow = build_flow_proposal(args.duration, minimum_frequency=args.fmin,
                                    maximum_frequency=args.fmax, device=device,
-                                   train_config={"epochs": args.flow_epochs})
+                                   train_config={"epochs": args.flow_epochs},
+                                   flow=args.flow_spec)
         flow_branch = {"signal": flow}
         rj_gen = dict(flow_branch)
         if "extrinsic" in branch_names:
@@ -827,10 +845,11 @@ def main():
         moves = fisher_inmodel + [(m, 0.1 * w) for (m, w) in moves]
         print(f"[mlflow] device={device} pretrained flow={args.mlflow_ckpt}")
     elif args.proposal == "flow":
-        device = "cuda" if (args.device == "gpu" and torch_cuda_available()) else "cpu"
+        device = "cuda" if (args.flow_device == "gpu" and torch_cuda_available()) else "cpu"
         flow = build_flow_proposal(args.duration, minimum_frequency=args.fmin,
                                    maximum_frequency=args.fmax, device=device,
-                                   train_config={"epochs": args.flow_epochs})
+                                   train_config={"epochs": args.flow_epochs},
+                                   flow=args.flow_spec)
         flow_branch = {"signal": flow}
         # in-model: learned flow over wavelet params (signal only, via gibbs so it
         # does not touch the extrinsic branch) + local Gaussian (both branches)
