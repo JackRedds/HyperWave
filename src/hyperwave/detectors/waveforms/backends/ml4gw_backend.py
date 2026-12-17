@@ -1,13 +1,25 @@
 """ml4gw / Torch waveform backend (batched, optional).
 
-``ML4GWWaveform`` generates a whole batch of CBC polarisations in a single Torch
-call, which is the natural fast path on GPU. ml4gw implements only
-``IMRPhenomD``, ``IMRPhenomPv2`` and ``TaylorF2`` and exposes a *time-domain*
-generator, so this backend produces time-domain plus/cross and FFTs them to the
+``ML4GWWaveform`` generates a whole batch of polarisations in a single Torch
+call, which is the natural fast path on GPU. ml4gw exposes *time-domain*
+generators, so this backend produces time-domain plus/cross and FFTs them to the
 analysis grid using HyperWave's :func:`~hyperwave.detectors.strain.nfft`
 convention. Detector projection is then done by
 :class:`~hyperwave.detectors.waveforms.template.Template` exactly as for the LAL
 backend, so both backends share one (continuous-phase) time-delay convention.
+
+Supported families:
+
+* CBC (:class:`ML4GWCBCWaveform`): ``IMRPhenomD``, ``IMRPhenomPv2``, ``TaylorF2``.
+* Single bursts (:class:`ML4GWBurstWaveform`): ``SineGaussian``, ``MorletGabor``,
+  ``WhiteNoiseBurst``, ``CosmicString``, ``Gaussian``.
+* Multi-component bursts (:class:`ML4GWMultiBurstWaveform`):
+  ``MultiSineGaussian``, ``MultiMorletGabor`` (ml4gw ``MultiWaveform`` wrapping
+  the single-burst generator).
+
+Time reference: the CBC coalescence and the burst centre (``shifts = 0``) are
+both referenced back to ``t = 0`` so that ``geocent_time`` in the template
+projection places the merger / burst centre at that GPS time.
 
 .. warning::
 
@@ -20,16 +32,34 @@ backend, so both backends share one (continuous-phase) time-delay convention.
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from ....ml4gw import require_ml4gw_modules, resolve_torch_device
 from .base import (WaveformBackend, normalize_intrinsic_batch, INTRINSIC_PARAMETERS_SG,
                    INTRINSIC_PARAMETERS_CS, INTRINSIC_PARAMETERS_GAUSSIAN, INTRINSIC_PARAMETERS_WNB,
-                   INTRINSIC_PARAMETERS_CBC)
+                   INTRINSIC_PARAMETERS_MG, INTRINSIC_PARAMETERS_CBC)
 
 from ..parameters import HyperwaveToCBC
 
-ML4GW_APPROXIMANTS = ("IMRPhenomD", "IMRPhenomPv2", "TaylorF2", "SineGaussian", "MultiWaveform", "WhiteNoiseBurst", "CosmicString", "Gaussian")
+CBC_APPROXIMANTS = ("IMRPhenomD", "IMRPhenomPv2", "TaylorF2")
+BURST_APPROXIMANTS = ("SineGaussian", "MorletGabor", "WhiteNoiseBurst", "CosmicString", "Gaussian")
+#: multi-component approximant -> single-burst generator it sums
+MULTI_APPROXIMANTS = {"MultiSineGaussian": "SineGaussian", "MultiMorletGabor": "MorletGabor"}
+
+ML4GW_APPROXIMANTS = CBC_APPROXIMANTS + BURST_APPROXIMANTS + tuple(MULTI_APPROXIMANTS)
+
+_PARAMETER_MAP = {
+    "IMRPhenomD": INTRINSIC_PARAMETERS_CBC,
+    "IMRPhenomPv2": INTRINSIC_PARAMETERS_CBC,
+    "TaylorF2": INTRINSIC_PARAMETERS_CBC,
+    "SineGaussian": INTRINSIC_PARAMETERS_SG,
+    "MorletGabor": INTRINSIC_PARAMETERS_MG,
+    "WhiteNoiseBurst": INTRINSIC_PARAMETERS_WNB,
+    "CosmicString": INTRINSIC_PARAMETERS_CS,
+    "Gaussian": INTRINSIC_PARAMETERS_GAUSSIAN,
+}
 
 
 def _chirp_mass_mass_ratio(mass_1, mass_2):
@@ -37,6 +67,16 @@ def _chirp_mass_mass_ratio(mass_1, mass_2):
     chirp_mass = (mass_1 * mass_2) ** 0.6 / total**0.2
     mass_ratio = mass_2 / mass_1
     return chirp_mass, mass_ratio
+
+
+def _batch_size(params):
+    """Number of sources in a parameter dict (leading axis of the largest entry)."""
+    n = 1
+    for value in params.values():
+        arr = np.asarray(value)
+        if arr.ndim >= 1:
+            n = max(n, arr.shape[0])
+    return n
 
 
 class ML4GWWaveform(WaveformBackend):
@@ -69,35 +109,27 @@ class ML4GWWaveform(WaveformBackend):
 
         self._modules = require_ml4gw_modules()
         self._device = resolve_torch_device(gpu=gpu, device=torch_device)
-        approximant_map = {
-            "IMRPhenomD": self._modules.IMRPhenomD,
-            "IMRPhenomPv2": self._modules.IMRPhenomPv2,
-            "TaylorF2": self._modules.TaylorF2,
-            "SineGaussian": self._modules.SineGaussian,
-            "MultiWaveform": self._modules.MultiWaveform,
-            "WhiteNoiseBurst": self._modules.WhiteNoiseBurst,
-            "CosmicString": self._modules.CosmicString,
-            "Gaussian": self._modules.Gaussian
-        }
-        parameter_map = {
-            "IMRPhenomD": INTRINSIC_PARAMETERS_CBC,
-            "IMRPhenomPv2": INTRINSIC_PARAMETERS_CBC,
-            "TaylorF2": INTRINSIC_PARAMETERS_CBC,
-            "SineGaussian": INTRINSIC_PARAMETERS_SG,
-            "MultiWaveform": INTRINSIC_PARAMETERS_SG,
-            "WhiteNoiseBurst": INTRINSIC_PARAMETERS_WNB,
-            "CosmicString": INTRINSIC_PARAMETERS_CS,
-            "Gaussian": INTRINSIC_PARAMETERS_GAUSSIAN
-        }
-        self._intrinsic_parameters = parameter_map[approximant]
-        self._approximant = approximant_map[approximant]
+
+        # single-burst generator class (for Multi* this is the component generator)
+        base = MULTI_APPROXIMANTS.get(approximant, approximant)
+        self._intrinsic_parameters = _PARAMETER_MAP[base]
+        self._approximant = getattr(self._modules, base)
 
     def _tensor(self, values):
         torch = self._modules.torch
-        return torch.as_tensor(np.asarray(values, dtype=float), dtype=torch.float64, device=self._device)
+        return torch.as_tensor(np.array(values, dtype=float), dtype=torch.float64, device=self._device)
 
     def parameter_adapter(self, batch):
-        return NotImplementedError
+        raise NotImplementedError
+
+    def _normalize(self, params):
+        """Return ``(n, batch)`` with every intrinsic parameter as an ``(n,)`` array."""
+        n = _batch_size(params)
+        return n, normalize_intrinsic_batch(params, n, self._intrinsic_parameters)
+
+    def _reference_time(self):
+        """Time (s from the window start) that is referenced back to ``t = 0``."""
+        raise NotImplementedError
 
     def _phase_correction(self, hp_fd, hc_fd, batch):
         """Override in subclasses if additional phase corrections are needed"""
@@ -105,13 +137,15 @@ class ML4GWWaveform(WaveformBackend):
 
     def _fft_correction(self, hp_fd, hc_fd, hp):
         torch = self._modules.torch
-        # ml4gw's TimeDomainCBCWaveformGenerator places the coalescence at
-        # (duration - right_pad) within the window. The LAL backend and the
-        # template's geocent_time projection both expect the coalescence at t=0,
-        # so reference it back: H(f) -> H(f) * exp(+2j pi f t_c). Without this the
-        # geocent placement is applied twice and the waveform is time-shifted.
-        t_c = float(self.duration - self.right_pad)
-        freqs = torch.fft.rfftfreq(hp.shape[-1], d=1.0 / self.sampling_rate).to(hp_fd.device)
+        # ml4gw places the CBC coalescence / burst centre at ``_reference_time()``
+        # within the window. The template's geocent_time projection expects it at
+        # t=0, so reference it back: H(f) -> H(f) * exp(+2j pi f t_c). Without this
+        # the geocent placement is applied on top of the in-window offset.
+        t_c = float(self._reference_time())
+        # float64: rfftfreq defaults to float32, which costs ~1e-4 in the phase
+        freqs = torch.fft.rfftfreq(
+            hp.shape[-1], d=1.0 / self.sampling_rate, dtype=torch.float64, device=hp_fd.device
+        )
         ang = (2.0 * np.pi * t_c) * freqs
         phase = torch.complex(torch.cos(ang), torch.sin(ang))
         hp_fd = hp_fd * phase
@@ -120,21 +154,22 @@ class ML4GWWaveform(WaveformBackend):
 
     def polarizations(self, params):
         torch = self._modules.torch
-        keys = list(params)
-        n = max((np.asarray(params[k]).size for k in keys), default=1) if keys else 1
-        batch = normalize_intrinsic_batch(params, n, self._intrinsic_parameters)
+        n, batch = self._normalize(params)
 
         waveform_params = self.parameter_adapter(batch)
-        hc, hp = self._generator(**waveform_params)  # (N, T) each
+        with torch.no_grad():
+            hc, hp = self._generator(**waveform_params)  # (N, T) each
+            hp = hp.to(torch.float64)
+            hc = hc.to(torch.float64)
 
-        # FFT to single-sided / fs convention on the analysis grid
-        hp_fd = torch.fft.rfft(hp, dim=-1) / self.sampling_rate
-        hc_fd = torch.fft.rfft(hc, dim=-1) / self.sampling_rate
+            # FFT to single-sided / fs convention on the analysis grid
+            hp_fd = torch.fft.rfft(hp, dim=-1) / self.sampling_rate
+            hc_fd = torch.fft.rfft(hc, dim=-1) / self.sampling_rate
 
-        hp_fd, hc_fd = self._fft_correction(hp_fd, hc_fd, hp)
+            hp_fd, hc_fd = self._fft_correction(hp_fd, hc_fd, hp)
 
-        hp_fd = (hp_fd).detach().cpu().numpy()
-        hc_fd = (hc_fd).detach().cpu().numpy()
+        hp_fd = hp_fd.detach().cpu().numpy()
+        hc_fd = hc_fd.detach().cpu().numpy()
 
         hp_fd, hc_fd = self._phase_correction(hp_fd, hc_fd, batch)
         n_freq = len(self.frequency_array)
@@ -153,6 +188,8 @@ class ML4GWCBCWaveform(ML4GWWaveform):
         **kwargs
     ):
         super().__init__(*args, **kwargs)
+        if self.approximant_name not in CBC_APPROXIMANTS:
+            raise ValueError(f"{self.approximant_name!r} is not a CBC approximant.")
         self._approximant = self._approximant().to(self._device)
 
         self._generator = self._modules.TimeDomainCBCWaveformGenerator(
@@ -163,6 +200,16 @@ class ML4GWCBCWaveform(ML4GWWaveform):
             f_ref=self.reference_frequency,
             right_pad=self.right_pad,
         ).to(self._device)
+
+    def _tensor(self, values):
+        # ml4gw's CBC approximants build float32 constants internally (e.g. the
+        # torch.heaviside calls in phenom_d.py) and fail on float64 inputs
+        torch = self._modules.torch
+        return torch.as_tensor(np.array(values, dtype=float), dtype=torch.float32, device=self._device)
+
+    def _reference_time(self):
+        # TimeDomainCBCWaveformGenerator puts the coalescence at duration - right_pad
+        return self.duration - self.right_pad
 
     def parameter_adapter(self, batch):
         mass_1 = batch["mass_1"]
@@ -206,27 +253,28 @@ class ML4GWCBCWaveform(ML4GWWaveform):
                 s2z=self._tensor(chi2z),
             )
         return params
-    
+
     def _phase_correction(self, hp_fd, hc_fd, batch):
         # ml4gw applies the coalescence phase with the opposite sign and a pi
         # offset relative to LAL: empirically arg<h_LAL | h_ml4gw> = pi - 2*phase
         # (independent of inclination/sky), so rotate each waveform by
         # exp(+i(2*phase - pi)) to match the LAL phase convention.
-        ph = batch["phase"]
-        ph = ph.detach().cpu().numpy() if hasattr(ph, "detach") else np.asarray(ph, dtype=float)
-        corr = np.exp(1j * (2.0 * ph.reshape(-1).astype(float) - np.pi))[:, None]
-        hp_fd = hp_fd * corr
-        hc_fd = hc_fd * corr
+        ph = np.asarray(batch["phase"], dtype=float).reshape(-1)
+        corr = np.exp(1j * (2.0 * ph - np.pi))[:, None]
+        return hp_fd * corr, hc_fd * corr
 
-        return hp_fd, hc_fd
-        
     def polarizations(self, params):
-        intrinsic = HyperwaveToCBC.convert(params)
-        print(intrinsic)
-        return super().polarizations(intrinsic)
+        return super().polarizations(HyperwaveToCBC.convert(params))
 
 
 class ML4GWBurstWaveform(ML4GWWaveform):
+    """Single-component ml4gw burst (SineGaussian, MorletGabor, WNB, CosmicString, Gaussian).
+
+    ``generator_kwargs`` are forwarded to the ml4gw generator's constructor, e.g.
+    ``{"polarized": True, "seed": 0}`` for ``WhiteNoiseBurst`` or
+    ``{"f_low": 10.0}`` for ``CosmicString``.
+    """
+
     def __init__(
         self,
         *args,
@@ -234,23 +282,105 @@ class ML4GWBurstWaveform(ML4GWWaveform):
         **kwargs
     ):
         super().__init__(*args, **kwargs)
-        # forwarded to the ml4gw generator's constructor, e.g. {"polarized": True}
-        # for WhiteNoiseBurst
+        if self.approximant_name not in BURST_APPROXIMANTS:
+            raise ValueError(
+                f"{self.approximant_name!r} is not a single-burst approximant; "
+                "use ML4GWMultiBurstWaveform for multi-component bursts."
+            )
         self.generator_kwargs = dict(generator_kwargs or {})
         self._generator = self._approximant(
             self.sampling_rate, self.duration, **self.generator_kwargs
         ).to(self._device)
 
+    def _reference_time(self):
+        # ml4gw bursts are centred (shifts = 0) on the middle of the window
+        return self.duration / 2.0
+
     def parameter_adapter(self, batch):
-        params = {
-            k: self._tensor(v) for k, v in batch.items() if k in self._intrinsic_parameters
-        }
-        return params
-    
-    def polarizations(self, params):
-        return super().polarizations(params)
+        return {k: self._tensor(v) for k, v in batch.items() if k in self._intrinsic_parameters}
 
 
-__all__ = ["ML4GWWaveform", "ML4GWCBCWWaveform", "ML4GWBurstWaveform", 
-           "ML4GW_APPROXIMANTS", "component_masses"]
+class ML4GWMultiBurstWaveform(ML4GWWaveform):
+    """Sum of ``K`` burst components per source via ml4gw's ``MultiWaveform``.
 
+    Per-component parameters can be given either as ``(N, K)`` arrays under the
+    bare name (``frequency``) or as ``K`` separate ``(N,)`` arrays with an index
+    suffix (``frequency_0``, ``frequency_1``, ...), which is what a flat
+    :class:`Template` parameter list produces. Parameters given only as ``(N,)``
+    under the bare name are shared by all components.
+
+    With ``generator_kwargs={"norm": True}`` (default) the summed waveform is
+    rescaled to ``hrss_tot``; with ``norm=False`` ``hrss_tot`` is not needed and
+    the component amplitudes (``hrss`` / ``amplitude``) are used as given.
+    Components padded with NaN are dropped from the sum.
+    """
+
+    def __init__(
+        self,
+        *args,
+        generator_kwargs=None,
+        **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+        if self.approximant_name not in MULTI_APPROXIMANTS:
+            raise ValueError(f"{self.approximant_name!r} is not a multi-component approximant.")
+        self.generator_kwargs = dict(generator_kwargs or {})
+        self.norm = bool(self.generator_kwargs.pop("norm", True))
+        component = self._approximant(
+            self.sampling_rate, self.duration, **self.generator_kwargs
+        )
+        self._generator = self._modules.MultiWaveform(
+            component, self.sampling_rate, self.duration, norm=self.norm
+        ).to(self._device)
+
+    def _reference_time(self):
+        return self.duration / 2.0
+
+    def _normalize(self, params):
+        n = _batch_size(params)
+        out = {}
+        for key in self._intrinsic_parameters:
+            value = self._gather(params, key, n)
+            if value is not None:
+                out[key] = value
+        if not any(v.ndim == 2 for v in out.values()):
+            raise KeyError(
+                f"{self.approximant_name} needs at least one per-component parameter, given "
+                "as an (N, K) array or as indexed keys like 'frequency_0', 'frequency_1'."
+            )
+        if self.norm:
+            if "hrss_tot" not in params:
+                raise KeyError(f"Missing 'hrss_tot' for {self.approximant_name} (norm=True).")
+            out["hrss_tot"] = np.broadcast_to(
+                np.asarray(params["hrss_tot"], dtype=float).reshape(-1), (n,)
+            ).copy()
+        else:
+            out["hrss_tot"] = np.zeros(n)
+        return n, out
+
+    @staticmethod
+    def _gather(params, key, n):
+        if key in params:
+            value = np.asarray(params[key], dtype=float)
+            if value.ndim == 2:
+                return np.broadcast_to(value, (n, value.shape[1])).copy()
+            return np.broadcast_to(value.reshape(-1), (n,)).copy()
+        pattern = re.compile(rf"^{re.escape(key)}_(\d+)$")
+        indexed = sorted(
+            ((int(m.group(1)), k) for k in params if (m := pattern.match(k))),
+        )
+        if indexed:
+            cols = [np.broadcast_to(np.asarray(params[k], dtype=float).reshape(-1), (n,))
+                    for _, k in indexed]
+            return np.stack(cols, axis=1)
+        from .base import INTRINSIC_DEFAULTS
+        if key in INTRINSIC_DEFAULTS:
+            return np.full(n, INTRINSIC_DEFAULTS[key], dtype=float)
+        raise KeyError(f"Missing required intrinsic parameter {key!r}.")
+
+    def parameter_adapter(self, batch):
+        return {k: self._tensor(v) for k, v in batch.items()}
+
+
+__all__ = ["ML4GWWaveform", "ML4GWCBCWaveform", "ML4GWBurstWaveform", "ML4GWMultiBurstWaveform",
+           "ML4GW_APPROXIMANTS", "CBC_APPROXIMANTS", "BURST_APPROXIMANTS", "MULTI_APPROXIMANTS"]

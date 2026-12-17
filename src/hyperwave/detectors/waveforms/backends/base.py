@@ -73,8 +73,18 @@ INTRINSIC_PARAMETERS_WNB = {
 INTRINSIC_PARAMETERS_GAUSSIAN = {
     "hrss",
     "polarization",
-    "eccentricity",
     "duration",
+}
+
+#: ml4gw MorletGabor; same convention as ``wavelets.morlet_gabor_fd`` except that
+#: ``shifts`` is the offset of t0 from the window centre (not the segment start)
+INTRINSIC_PARAMETERS_MG = {
+    "quality",
+    "frequency",
+    "amplitude",
+    "phase",
+    "shifts",
+    "ellipticity",
 }
 
 EXTRINSIC_DEFAULTS = {
@@ -95,6 +105,8 @@ INTRINSIC_DEFAULTS = {
     "lambda_1": 0.0,
     "lambda_2": 0.0,
     "eccentricity": 0.0,
+    "polarization": 0.0,
+    "ellipticity": 0.0,
 }
 
 
@@ -140,6 +152,7 @@ __all__ = [
     "INTRINSIC_PARAMETERS_WNB",
     "INTRINSIC_PARAMETERS_CS",
     "INTRINSIC_PARAMETERS_GAUSSIAN",
+    "INTRINSIC_PARAMETERS_MG",
     "INTRINSIC_DEFAULTS",
     "normalize_intrinsic_batch",
     "EXTRINSIC_DEFAULTS"

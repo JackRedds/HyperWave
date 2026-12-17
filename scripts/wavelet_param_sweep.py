@@ -22,7 +22,9 @@ injected signal and the sampler seed (``--seed``) stay fixed. Those runs write
 ``--set KEY=VALUE`` holds a parameter fixed (away from the script default) for
 every run; prefix it with a family (``--set sg:quality=10``) to apply it to that
 family only. Every other option is passed straight through to
-``wavelet_reconstruction.py`` (``--device``, ``--proposal``, ``--nsteps``, ...).
+``wavelet_reconstruction.py`` (``--device``, ``--proposal``, ``--nsteps``, ...), so
+each grid point is a full single-injection run of the shared sampler
+(``wavelet_sampling.py``).
 
 Run ``i`` writes ``<outdir>/<waveform>/run_XXXX.npz`` (+ ``run_XXXX.log``, and
 plots with ``--recon-plots``); ``i`` (used by ``--indices``) counts across all
@@ -62,11 +64,11 @@ import sys
 
 import numpy as np
 
+# family names only (wavelet_families imports just NumPy, so --dry-run stays instant)
+from wavelet_families import NAMES as FAMILIES
+
 RECON_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "wavelet_reconstruction.py")
-# kept in sync with wavelet_reconstruction.WAVEFORMS (not imported: it pulls in
-# eryn/torch, and --dry-run should stay instant)
-FAMILIES = ["bbh", "sg", "cs", "gaussian", "wnb"]
 SNR_KEY = "snr"
 
 

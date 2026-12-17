@@ -21,7 +21,7 @@ import numpy as np
 
 from ..geometry import get_detector
 from .backends.lal_backend import LALCBCWaveform
-from .backends.ml4gw_backend import ML4GWCBCWaveform, ML4GWBurstWaveform
+from .backends.ml4gw_backend import ML4GWCBCWaveform, ML4GWBurstWaveform, ML4GWMultiBurstWaveform
 
 # Default sampled parameters (geocent_time is usually supplied via
 # ``static_parameters``, matching HyperWave's existing examples).
@@ -36,7 +36,9 @@ BACKENDS = {
     "IMRPhenomPv2": ML4GWCBCWaveform,
     "TaylorF2": ML4GWCBCWaveform,
     "SineGaussian": ML4GWBurstWaveform,
-    "MultiSineGaussian": ML4GWBurstWaveform,
+    "MorletGabor": ML4GWBurstWaveform,
+    "MultiSineGaussian": ML4GWMultiBurstWaveform,
+    "MultiMorletGabor": ML4GWMultiBurstWaveform,
     "WhiteNoiseBurst": ML4GWBurstWaveform,
     "Gaussian": ML4GWBurstWaveform,
     "CosmicString": ML4GWBurstWaveform,
@@ -69,7 +71,7 @@ class Template:
         # which may be sparse/non-uniform — used by the heterodyne likelihood.
         self.sequence = bool(sequence)
         # extra constructor kwargs for the ml4gw burst generator
-        # (e.g. {"polarized": True} for WhiteNoiseBurst)
+        # (e.g. {"polarized": True} for WhiteNoiseBurst, {"norm": False} for Multi*)
         self.generator_kwargs = dict(generator_kwargs or {})
         self.detector_names = [str(d) for d in detectors]
         self.detectors = [get_detector(name) for name in self.detector_names]
@@ -114,11 +116,13 @@ class Template:
         if backend == "ml4gw":
             if self.sequence:
                 raise ValueError("sequence=True is only supported by the 'lal' backend.")
+            if self.approximant not in BACKENDS:
+                raise ValueError(f"ml4gw backend supports {sorted(BACKENDS)}, not {self.approximant!r}.")
             backend_cls = BACKENDS[self.approximant]
             right_pad = float(self.start_time + self.duration - self.trigger_time)
             kw = {}
             if self.generator_kwargs:
-                if backend_cls is not ML4GWBurstWaveform:
+                if backend_cls not in (ML4GWBurstWaveform, ML4GWMultiBurstWaveform):
                     raise ValueError("generator_kwargs is only supported for ml4gw burst waveforms.")
                 kw["generator_kwargs"] = self.generator_kwargs
             return backend_cls(
